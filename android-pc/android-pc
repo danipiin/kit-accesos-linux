@@ -1,0 +1,194 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export LC_ALL=C
+umask 077
+file=Bliss-v16.9.7-x86_64-OFFICIAL-foss-20241011.iso
+digest=735cb962ec6bd92b62eb82a812831a38d79a0dfdf12b7973d2d0f7ab001ba68e
+url="https://downloads.sourceforge.net/project/blissos-x86/Official/BlissOS16/FOSS/Generic/$file"
+state="${XDG_DATA_HOME:-"$HOME/.local/share"}/android-pc-portable"
+domain=Android-PC-Portable
+v=(virsh --connect qemu:///session)
+fail(){ printf 'Android PC: %s\n' "$*" >&2; exit 1; }
+need(){ local c; for c; do command -v "$c" >/dev/null || fail "Falta $c. Consulta README.md."; done; }
+usage(){
+ cat <<'HELP'
+Android PC portátil, Linux x86_64 (KVM, solo usuario, invitado sin red).
+  ./android-pc instalar --iso /ruta/a/Bliss.iso
+  ./android-pc instalar --descargar
+  ./android-pc instalar                     # reutiliza la ISO y datos locales
+  ./android-pc iniciar [--sin-visor]
+  ./android-pc detener                       # apagado normal, nunca forzado
+  ./android-pc estado
+  ./android-pc desinstalar                   # conserva ISO, sistema y datos
+  ./android-pc borrar-datos                  # Papelera, requiere desinstalar
+  ./android-pc verificar-iso /ruta/a/Bliss.iso
+HELP
+}
+action=${1:-ayuda}; if (($#)); then shift; fi
+case "$action" in ayuda|--help|-h) (($#==0)) || fail 'Argumentos de más.'; usage; exit;; esac
+[[ $EUID != 0 ]] || fail 'Ejecuta estos scripts como tu usuario habitual, no con sudo.'
+[[ $(uname -m) == x86_64 ]] || fail 'Este paquete necesita Linux x86_64.'
+check_iso(){
+  [[ -f $1 && ! -L $1 ]] || fail 'La ISO debe ser un archivo normal, no un enlace.'
+  need sha256sum
+  local current; current=$(sha256sum < "$1"); current=${current%% *}
+  [[ $current == "$digest" ]] || fail 'SHA-256 incorrecto: no se usará la ISO.'
+}
+if [[ $action == verificar-iso ]]; then
+  (($#==1)) || fail 'Indica la ruta de la ISO.'
+  check_iso "$1"; echo 'SHA-256 oficial verificado.'; exit
+fi
+case "$action" in instalar|iniciar|detener|estado|desinstalar|borrar-datos) ;; *) usage; fail 'Orden desconocida.';; esac
+need virsh flock python3
+[[ $state == /* && $state != /android-pc-portable ]] || fail 'XDG_DATA_HOME debe ser absoluto.'
+if [[ $action != instalar && ! -e $state ]]; then
+  (($#==0)) || [[ $action == iniciar && ${1:-} == --sin-visor && $# == 1 ]] || fail 'Argumentos de más.'
+  if [[ $action == iniciar ]]; then fail 'Primero ejecuta instalar.'; fi
+  echo 'Android PC portátil no está instalado.'; exit
+fi
+[[ ! -L $state ]] || fail 'La carpeta de estado es un enlace.'
+install -d -m 700 -- "$state"
+[[ -O $state && -d $state ]] || fail 'La carpeta de estado no pertenece a tu usuario.'
+[[ ! -e $state/.lock || ( -f $state/.lock && ! -L $state/.lock && -O $state/.lock ) ]] || fail 'Archivo de bloqueo no válido.'
+exec 9>"$state/.lock"; flock -n 9 || fail 'Ya hay una operación en marcha.'
+for name in .lock uuid "$file" sistema.ext4 kernel initrd.img datos.qcow2 domain.xml; do
+  p="$state/$name"
+  [[ ! -L $p && ( ! -e $p || ( -f $p && -O $p ) ) ]] || fail "Archivo local no válido: $name."
+done
+"${v[@]}" uri >/dev/null || fail 'No se pudo abrir libvirt en qemu:///session.'
+present=$("${v[@]}" domuuid "$domain" 2>/dev/null || true)
+uuid=
+if [[ -f $state/uuid ]]; then
+  read -r uuid < "$state/uuid" || fail 'No se pudo leer el UUID.'
+  [[ $uuid =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] || fail 'UUID no válido.'
+fi
+[[ -z $present || ( -n $uuid && $present == "$uuid" ) ]] || fail 'El nombre corresponde a otra máquina; no se toca.'
+stage=
+cleanup(){ if [[ -n $stage && -d $stage ]]; then rm -rf -- "$stage"; fi; }
+trap cleanup EXIT
+domstate(){ "${v[@]}" domstate "$domain"; }
+case "$action" in
+ instalar)
+   [[ -z $present || $(domstate) == 'shut off' ]] || fail 'Apaga primero la máquina virtual.'
+   [[ -r /dev/kvm && -w /dev/kvm ]] || fail 'KVM no disponible para este usuario. Comprueba virtualización y permisos.'
+   need qemu-system-x86_64 qemu-img mkfs.ext4 bsdtar truncate
+   stage=$(mktemp -d "$state/.preparar.XXXXXXXX")
+   iso="$state/$file"
+   mode=${1:-}; src=
+   case "$mode" in
+     --descargar)
+       (($#==1)) || fail 'Argumentos de más.'
+       if [[ ! -f $iso ]]; then
+         need curl
+         echo 'Descargando la ISO FOSS oficial archivada (unos 2,3 GB)…'
+         curl --proto '=https' --proto-redir '=https' --fail --location --show-error --progress-bar --connect-timeout 15 --retry 2 -o "$stage/descarga.iso" "$url"
+         check_iso "$stage/descarga.iso"
+         mv -T -- "$stage/descarga.iso" "$iso"
+       fi
+       ;;
+     --iso)
+       (($#==2)) || fail 'Indica la ruta de la ISO.'
+       src=$2
+       if [[ ! $src -ef $iso ]]; then
+         [[ -f $src && ! -L $src ]] || fail 'La ISO debe ser un archivo normal.'
+         cp --reflink=auto -- "$src" "$stage/local.iso"
+         check_iso "$stage/local.iso"
+         if [[ ! -e $iso ]]; then mv -T -- "$stage/local.iso" "$iso"; fi
+       fi
+       ;;
+     '') (($#==0)) || fail 'Argumentos de más.';;
+     *) fail 'Usa --iso RUTA, --descargar o ninguna opción.';;
+   esac
+   [[ -f $iso ]] || fail 'Falta la ISO. Usa instalar --descargar o instalar --iso RUTA.'
+   check_iso "$iso"; echo 'ISO verificada.'
+   if [[ ! -f $state/sistema.ext4 || ! -f $state/kernel || ! -f $state/initrd.img ]]; then
+     echo 'Preparando el sistema virtual de solo lectura…'
+     mkdir -p "$stage/tree/android"
+     for src in kernel initrd.img system.efs; do
+       out="$stage/$src"
+       [[ $src != system.efs ]] || out="$stage/tree/android/$src"
+       bsdtar -xOf "$iso" "$src" > "$out"
+       [[ -s $out ]] || fail "La ISO no contiene $src."
+     done
+     truncate -s 2600M "$stage/sistema.ext4"
+     mkfs.ext4 -q -F -m 0 -L BLISSSYSTEM -d "$stage/tree" "$stage/sistema.ext4"
+     for src in kernel initrd.img sistema.ext4; do
+       chmod 400 "$stage/$src"
+       mv -T -- "$stage/$src" "$state/$src"
+     done
+   fi
+   if [[ ! -f $state/datos.qcow2 ]]; then
+     echo 'Creando un disco virtual personal vacío (16 GiB de capacidad, uso real dinámico)…'
+     truncate -s 16G "$stage/datos.raw"
+     mkfs.ext4 -q -F -m 0 -L BLISSDATA "$stage/datos.raw"
+     qemu-img convert -f raw -O qcow2 "$stage/datos.raw" "$stage/datos.qcow2"
+     ln -- "$stage/datos.qcow2" "$state/datos.qcow2"
+   else echo 'Se conservan los datos de Android.'; fi
+   if [[ -z $uuid ]]; then
+     uuid=$(python3 -c 'import uuid; print(uuid.uuid4())')
+     printf '%s\n' "$uuid" > "$state/uuid"
+   fi
+   script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+   python3 "$script_dir/domain.py" generar "$state" "$uuid" "$(command -v qemu-system-x86_64)" > "$stage/domain.xml"
+   "${v[@]}" define --validate "$stage/domain.xml"
+   mv -T -- "$stage/domain.xml" "$state/domain.xml"
+   echo 'Android PC instalado en tu sesión. Ejecuta ./android-pc iniciar.'
+   ;;
+ iniciar)
+   mode=${1:-}
+   if [[ -z $mode ]]; then (($#==0)) || fail 'Argumentos de más.'; else [[ $mode == --sin-visor && $# == 1 ]] || fail 'Opción no válida.'; fi
+   [[ -n $present ]] || fail 'Primero ejecuta instalar.'
+   [[ -r /dev/kvm && -w /dev/kvm ]] || fail 'No hay acceso de usuario a /dev/kvm.'
+   case $(domstate) in
+     'shut off')
+       script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+       "${v[@]}" dumpxml --inactive "$domain" | python3 "$script_dir/domain.py" verificar "$state" "$uuid"
+       "${v[@]}" start "$domain"
+       ;;
+     running|idle) echo 'Android ya está en marcha.';;
+     *) fail 'Estado no previsto. Revisa la VM en libvirt; no se cambia nada.';;
+   esac
+   # Liberar el bloqueo antes de abrir un visor que puede seguir vivo.
+   flock -u 9; exec 9>&-
+   if [[ $mode != --sin-visor ]]; then
+     if command -v virt-viewer >/dev/null; then exec virt-viewer --connect qemu:///session "$domain"; fi
+     if command -v virt-manager >/dev/null; then exec virt-manager --connect qemu:///session --show-domain-console "$domain"; fi
+     echo 'VM iniciada. Instala virt-viewer o virt-manager para ver la pantalla.'
+   fi
+   ;;
+ detener)
+   (($#==0)) || fail 'Argumentos de más.'
+   if [[ -z $present || $(domstate) == 'shut off' ]]; then echo 'Android está apagado o no instalado.'; exit; fi
+   [[ $(domstate) == running || $(domstate) == idle ]] || fail 'La VM no está en marcha normal. Revísala en el visor.'
+   "${v[@]}" shutdown "$domain"
+   for ((i=0;i<20;i++)); do
+     [[ $(domstate) != 'shut off' ]] || { echo 'Android apagado.'; exit; }
+     sleep 1
+   done
+   fail 'No se ha forzado el apagado. Apaga desde el menú de Android.'
+   ;;
+ estado)
+   (($#==0)) || fail 'Argumentos de más.'
+   if [[ -n $present ]]; then domstate; else echo 'No instalado en libvirt.'; fi
+   if [[ -f $state/datos.qcow2 ]]; then echo "Disco de Android conservado: $state/datos.qcow2"; fi
+   ;;
+ desinstalar)
+   (($#==0)) || fail 'Argumentos de más.'
+   if [[ -z $present ]]; then echo 'No hay registro de Android PC que retirar; los datos se conservan.'; exit; fi
+   [[ $(domstate) == 'shut off' ]] || fail 'Apaga Android antes. No se fuerza.'
+   "${v[@]}" undefine "$domain"
+   echo 'Registro retirado. Se conservaron ISO, sistema y datos; puedes reinstalar sin perderlos.'
+   ;;
+ borrar-datos)
+   (($#==0)) || fail 'Argumentos de más.'
+   [[ -z $present ]] || fail 'Desinstala primero la VM; no se aparta un disco registrado.'
+   if [[ ! -f $state/datos.qcow2 ]]; then echo 'No hay datos de Android que mover.'; exit; fi
+   need gio
+   [[ -t 0 ]] || fail 'Abre una terminal interactiva. No se acepta confirmación por tubería.'
+   printf 'Se moverá a la Papelera solo este disco de Android:\n%s\n' "$state/datos.qcow2"
+   read -r -p 'Escribe BORRAR DATOS para confirmar: ' phrase || exit 1
+   [[ $phrase == 'BORRAR DATOS' ]] || fail 'Cancelado. No se ha movido nada.'
+   gio trash -- "$state/datos.qcow2"
+   echo 'El disco personal está en la Papelera. No se han tocado la ISO ni el sistema.'
+   ;;
+esac
